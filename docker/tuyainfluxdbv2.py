@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Poll a Tuya air-quality monitor DIRECTLY over the LAN and write dps to InfluxDB.
 
-Replaces the cloud poller (deployed Aug 2026, git 46f2652). Data flows:
-device --UDP/TCP LAN--> this poller --> InfluxDB. The Tuya cloud is contacted
-ONLY for local-key maintenance: (a) when no key is configured at startup, or
-(b) when the configured key is rejected with error 914 (= the device rotated
-its local_key — the failure mode that killed the original LAN poller).
-A "CLOUD CONTACT" warning is logged every time that happens. No sensor
-readings ever transit Tuya's servers.
+LAN-ONLY: no Tuya cloud client, no internet contact. The sensor's internet
+access is blocked at the UniFi gateway (traffic rule: client f8:17:2d:7b:3c:bd
+-> external zone), so its local_key cannot rotate via the cloud. The local_key
+comes from config.yaml (tuya.local_key) or TUYA_LOCAL_KEY.
+
+If the LAN query rejects the key (error 914) the poller logs a warning and keeps
+retrying with the same key — there is NO automatic cloud refresh. A persistent
+914 means the key changed (re-pair / update tuya.local_key by hand).
 
 Schema is unchanged from the previous pollers, so the Grafana "Home AQI"
 dashboard keeps working without edits:
@@ -22,12 +23,11 @@ broadcast rediscovery fallback is NOT viable from a Docker bridge network
 (broadcasts are not forwarded), so the IP must be configured.
 
 Config precedence: environment variable > config.yaml (docker/config.yaml).
-Env vars: TUYA_DEVICE_ID, TUYA_DEVICE_IP, TUYA_LOCAL_KEY (optional; fetched
-          from cloud on 914/absent if TUYA_API_KEY+TUYA_API_SECRET are set),
-          TUYA_DEVICE_VERSION (default 3.5), TUYA_API_KEY, TUYA_API_SECRET,
-          TUYA_REGION (default "in"), INFLUX_URL, INFLUX_TOKEN, INFLUX_ORG,
-          INFLUX_BUCKET, POLL_INTERVAL (seconds, default 60),
-          STATUS_TIMEOUT (seconds, default 6), LOG_LEVEL (default INFO).
+Env vars: TUYA_DEVICE_ID, TUYA_DEVICE_IP, TUYA_LOCAL_KEY (required unless set
+          in config.yaml), TUYA_DEVICE_VERSION (default 3.5),
+          INFLUX_URL, INFLUX_TOKEN, INFLUX_ORG, INFLUX_BUCKET,
+          POLL_INTERVAL (seconds, default 60), STATUS_TIMEOUT (seconds,
+          default 6), LOG_LEVEL (default INFO).
 """
 import logging
 import os
@@ -142,10 +142,6 @@ def main():
     except (TypeError, ValueError):
         version = 3.5
 
-    api_key = get_cfg(cfg, "tuya.api_key", "TUYA_API_KEY")
-    api_secret = get_cfg(cfg, "tuya.api_secret", "TUYA_API_SECRET")
-    api_region = get_cfg(cfg, "tuya.region", "TUYA_REGION", "in")
-
     if not influx_token or not device_id:
         logger.error("Missing config: need INFLUX_TOKEN + TUYA_DEVICE_ID (env or config.yaml).")
         sys.exit(1)
@@ -159,35 +155,17 @@ def main():
     write_api = write_client.write_api(write_options=SYNCHRONOUS)
     logger.info("InfluxDB client configured for %s bucket=%s org=%s", influx_url, influx_bucket, influx_org)
 
-    # Cloud client used ONLY for key maintenance (914 recovery / missing key).
-    cloud = None
-    if api_key and api_secret:
-        cloud = tinytuya.Cloud(apiRegion=api_region, apiKey=api_key, apiSecret=api_secret,
-                               apiDeviceID=device_id)
-        logger.info("Tuya cloud client ready (key-maintenance only; region=%s)", api_region)
-    else:
-        logger.warning("No TUYA_API_KEY/TUYA_API_SECRET configured — local_key rotation "
-                       "recovery (error 914) will NOT work until creds are added.")
+    if not local_key:
+        logger.error("Missing TUYA_LOCAL_KEY (tuya.local_key in config.yaml); "
+                     "the LAN-only poller cannot run without it.")
+        sys.exit(1)
+    logger.info("LAN-only poller: no Tuya cloud contact (device internet is blocked at UniFi)")
 
     if device_ip:
         logger.info("LAN poller target: %s:%s (v%s) device %s", device_ip, 6668, version, device_id)
     else:
         logger.error("No device IP configured; exiting.")
         sys.exit(1)
-
-    def cloud_fetch_key():
-        """Contact the Tuya cloud ONCE to fetch the device's current local_key."""
-        if cloud is None:
-            return None
-        logger.warning("CLOUD CONTACT (key maintenance only — no sensor data): fetching local_key")
-        try:
-            for dev in cloud.getdevices():
-                if dev.get("id") == device_id and dev.get("key"):
-                    logger.warning("Cloud returned a fresh local_key for %s", device_id)
-                    return dev["key"]
-        except Exception as e:
-            logger.error("Cloud key fetch failed: %s", e)
-        return None
 
     def poll_once():
         """One LAN status query. Returns (dps, err): dps dict on success,
@@ -209,35 +187,19 @@ def main():
     consecutive_failures = 0
     while True:
         try:
-            # Key missing at startup (first boot): fetch once from the cloud.
-            if not local_key:
-                new_key = cloud_fetch_key()
-                if new_key:
-                    local_key = new_key
-                else:
-                    logger.error("No local_key available; sleeping %ds and retrying", poll_interval)
-                    time.sleep(poll_interval)
-                    continue
-
             dps, err = poll_once()
 
-            if err == "914":
-                consecutive_failures += 1
-                logger.warning("LAN query rejected the local_key (error 914 — key rotated)")
-                new_key = cloud_fetch_key()
-                if new_key and new_key != local_key:
-                    local_key = new_key
-                    logger.warning("Refreshed local_key; retrying immediately")
-                    dps, err = poll_once()  # single retry with the fresh key
-                else:
-                    logger.error("Key refresh did not yield a new key; will retry next cycle")
-
-            if err is not None and err not in ("914",):
-                # Expected for a sleeping battery device; don't spam the logs.
+            if err is not None:
                 consecutive_failures += 1
                 if consecutive_failures in (1, 10, 30) or consecutive_failures % 60 == 0:
-                    logger.warning("Device not answering (asleep/unreachable) [%d in a row]: %s",
-                                   consecutive_failures, err)
+                    if err == "914":
+                        logger.warning("LAN query rejected the local_key (error 914) "
+                                       "[%d in a row] — the key changed; update tuya.local_key",
+                                       consecutive_failures)
+                    else:
+                        # Expected for a sleeping battery device; don't spam the logs.
+                        logger.warning("Device not answering (asleep/unreachable) "
+                                       "[%d in a row]: %s", consecutive_failures, err)
 
             if err is None and isinstance(dps, dict) and dps:
                 consecutive_failures = 0
